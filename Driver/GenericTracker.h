@@ -13,6 +13,7 @@
 #include "CameraStream.h"
 #include "CalibrationTracker.h"
 #include "FloorLevel.h"
+#include "StreamWatchdog.h"
 #include "UniverseKeeper.h"
 
 // Main Xvisio SDK header, found through the project's $(XvsdkDir)\include directory.
@@ -179,6 +180,7 @@ private:
     std::atomic<double> m_lastPoseTickMs{0.0};
     std::atomic<double> m_lastAppliedPredictionMs{0.0};
     std::atomic<double> m_lastCallbackTime{0.0};
+    std::atomic<double> m_lastImuCallbackTime{0.0};
     std::atomic<double> m_lastCallbackToSubmitMs{0.0};
     // Age of the SDK's own filtered pose when its callback arrives. getPose stamps its
     // result "call time + prediction", which hides how old the sensor data really is.
@@ -187,7 +189,15 @@ private:
     angular_velocity::Selector m_angularSelector; // pose thread only
     std::atomic<int> m_linearFrame{0};  // 0 unknown, 1 world, 2 body
     angular_velocity::LinearSelector m_linearSelector; // pose thread only
-    double m_firstValidTime{0.0};                 // pose-thread-local; steady seconds of first valid pose
+    std::atomic<double> m_firstValidTime{0.0};    // steady seconds of first valid pose in current connection
+    std::atomic<double> m_lastValidPoseTime{0.0}; // steady seconds of most recent valid pose
+    std::atomic<bool>   m_confidenceMeaningful{false};
+    std::atomic<int>    m_consecutivePoseFailures{0};
+    std::atomic<bool>   m_bResetPoseThreadState{false};
+    std::atomic<bool>   m_poseTickInFlight{false};
+    std::atomic<bool>   m_bReconnectRequested{false};
+    std::atomic<int>    m_reconnectCount{0};
+    std::atomic<uint64_t> m_connectionEpoch{0};
 
     // CSLAM / world transform
     std::atomic<bool> m_bCslamLoadAttempted{false};
@@ -203,15 +213,24 @@ private:
     std::string m_sSerialNumber;
     std::string m_sModelNumber;
 
+    std::mutex m_sdkMutex;
     std::shared_ptr<xv::Device> m_pDevice;
+    std::mutex m_cameraMutex;
     CameraStream m_cameraStream;
-    int m_cameraCallbackId{-1}; // UDP thread owns registration
+    int m_cameraCallbackId{-1}; // guarded by m_cameraMutex
     std::shared_ptr<xv::Slam> m_pSlam;
     int m_slamPoseCallbackId{-1};
-    // Published true (release) by InitThreadFunction only after m_pSlam is fully assigned
-    // and started; read (acquire) by the pose thread before touching m_pSlam. Prevents a
-    // torn read of the shared_ptr during the ~12s background init.
+    // Published true (release) by ConnectSdk only after m_pSlam is fully assigned
+    // and started; read (acquire) by the pose thread before touching m_pSlam.
     std::atomic<bool> m_bSlamReady{false};
+
+    std::shared_ptr<xv::Device> GetDevice();
+    std::shared_ptr<xv::Slam> GetSlam();
+    bool ConnectSdk(bool isReconnect);
+    void TeardownSdk(bool publishDisconnectedPose);
+    void StopCameraStream();
+    void ResetSessionTrackingState();
+    bool SleepInterruptibleMs(int totalMs);
 
     std::thread m_initThread;
     bool m_bStopInitThread;   // plain bool: xv::getDevices takes a bool*

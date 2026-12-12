@@ -165,6 +165,7 @@
     <ClInclude Include="FloorLevel.h" />
     <ClInclude Include="CameraStream.h" />
     <ClInclude Include="StereoFrame.h" />
+    <ClInclude Include="StreamWatchdog.h" />
     <ClInclude Include="UniverseKeeper.h" />
   </ItemGroup>
   <ItemGroup>
