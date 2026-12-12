@@ -125,6 +125,14 @@ vr::EVRInitError CGenericTracker::Activate(uint32_t unObjectId)
 
     LoadConfig();
 
+    uint64_t initialUniverse = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_universeMutex);
+        initialUniverse = m_universeKeeper.ActiveUniverseId();
+    }
+    vr::VRProperties()->SetUint64Property(m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, initialUniverse);
+    if (m_calibrationTracker) m_calibrationTracker->SetUniverseId(initialUniverse);
+
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         Log("Failed to initialize Winsock");
@@ -465,6 +473,72 @@ void CGenericTracker::RunFrame()
 {
     // Pose acquisition and submission now live on the dedicated ~250 Hz pose thread
     // (PoseThreadFunction) so tracking is not quantized to SteamVR's RunFrame cadence.
+    MaintainUniverseId();
+}
+
+void CGenericTracker::MaintainUniverseId()
+{
+    if (!m_headOverrideEnabled.load(std::memory_order_relaxed)) return;
+    if (!vr::VRProperties()) return;
+
+    const auto hmdContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+    if (hmdContainer == vr::k_ulInvalidPropertyContainer) return;
+
+    vr::ETrackedPropertyError classErr = vr::TrackedProp_Success;
+    const int32_t devClass = vr::VRProperties()->GetInt32Property(hmdContainer, vr::Prop_DeviceClass_Int32, &classErr);
+    if (classErr != vr::TrackedProp_Success || devClass != vr::TrackedDeviceClass_HMD) return;
+
+    vr::ETrackedPropertyError curErr = vr::TrackedProp_Success;
+    const uint64_t hmdCurrent = vr::VRProperties()->GetUint64Property(
+        hmdContainer, vr::Prop_CurrentUniverseId_Uint64, &curErr);
+    const uint64_t currentVal = (curErr == vr::TrackedProp_Success) ? hmdCurrent : 0;
+
+    vr::ETrackedPropertyError prevErr = vr::TrackedProp_Success;
+    const uint64_t hmdPrev = vr::VRProperties()->GetUint64Property(
+        hmdContainer, vr::Prop_PreviousUniverseId_Uint64, &prevErr);
+    const uint64_t prevVal = (prevErr == vr::TrackedProp_Success) ? hmdPrev : 0;
+
+    universe_keeper::Decision decision;
+    {
+        std::lock_guard<std::mutex> lock(m_universeMutex);
+        decision = m_universeKeeper.Update(currentVal, prevVal);
+    }
+
+    if (decision.adoptedExternalUniverse) {
+        Log("Universe: latched HMD universe ID %llu.", static_cast<unsigned long long>(decision.universeId));
+    }
+    if (decision.shouldWriteHmd) {
+        const auto writeErr = vr::VRProperties()->SetUint64Property(
+            hmdContainer, vr::Prop_CurrentUniverseId_Uint64, decision.universeId);
+        if (writeErr == vr::TrackedProp_Success) {
+            Log("Universe: restored HMD Prop_CurrentUniverseId_Uint64 from 0 to %llu (preventing C200 Room Setup alert).",
+                static_cast<unsigned long long>(decision.universeId));
+        } else {
+            const double now = SteadyNowSeconds();
+            if (now - m_lastUniverseWriteErrLog > 10.0) {
+                m_lastUniverseWriteErrLog = now;
+                Log("Universe: failed to set HMD Prop_CurrentUniverseId_Uint64 to %llu (err=%d).",
+                    static_cast<unsigned long long>(decision.universeId), static_cast<int>(writeErr));
+            }
+        }
+    }
+    if (decision.shouldSyncTrackers) {
+        if (m_ulPropertyContainer != vr::k_ulInvalidPropertyContainer) {
+            vr::VRProperties()->SetUint64Property(
+                m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, decision.universeId);
+        }
+        if (m_calibrationTracker) {
+            m_calibrationTracker->SetUniverseId(decision.universeId);
+        }
+    }
+    if (decision.shouldPersist && vr::VRSettings()) {
+        vr::EVRSettingsError setErr = vr::VRSettingsError_None;
+        const std::string val = std::to_string(decision.universeId);
+        vr::VRSettings()->SetString("BSB-SLAM", "universe_id", val.c_str(), &setErr);
+        if (setErr == vr::VRSettingsError_None) {
+            Log("Universe: persisted universe_id=%s to steamvr.vrsettings.", val.c_str());
+        }
+    }
 }
 
 void CGenericTracker::PoseThreadFunction()
@@ -1067,6 +1141,28 @@ void CGenericTracker::LoadConfig()
     getB("angular_velocity_local", cfg.angular_velocity_local);
     getF("head_height", cfg.head_height);
     getB("use_cslam", cfg.use_cslam);
+
+    {
+        char buf[64] = {0};
+        vr::VRSettings()->GetString("BSB-SLAM", "universe_id", buf, sizeof(buf), &err);
+        if (err == vr::VRSettingsError_None && buf[0] != '\0') {
+            try {
+                cfg.universe_id = std::stoull(buf);
+            } catch (...) {
+                cfg.universe_id = 0;
+            }
+        }
+    }
+    {
+        char overrideBuf[64] = {0};
+        vr::VRSettings()->GetString("TrackingOverrides", "/devices/BSB-SLAM/SLAM_TRACKER_001", overrideBuf, sizeof(overrideBuf), &err);
+        const bool headOverride = (err == vr::VRSettingsError_None && std::string(overrideBuf) == "/user/head");
+        m_headOverrideEnabled.store(headOverride, std::memory_order_relaxed);
+    }
+    if (cfg.universe_id != 0) {
+        std::lock_guard<std::mutex> lock(m_universeMutex);
+        m_universeKeeper.SetConfigured(cfg.universe_id);
+    }
 
     if (cfg.calibration_version != kCalibrationVersion)
     {

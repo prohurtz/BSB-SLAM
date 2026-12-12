@@ -13,6 +13,7 @@
 #include "CameraStream.h"
 #include "CalibrationTracker.h"
 #include "FloorLevel.h"
+#include "UniverseKeeper.h"
 
 // Main Xvisio SDK header, found through the project's $(XvsdkDir)\include directory.
 #include <xvsdk/xv-sdk.h>
@@ -96,6 +97,9 @@ struct TrackerConfig
 
     // Load a persisted CSLAM reference map at startup if one exists.
     bool use_cslam{true};
+
+    // Persisted non-zero tracking universe ID (0 = none saved yet).
+    uint64_t universe_id{0};
 };
 
 class CGenericTracker : public vr::ITrackedDeviceServerDriver
@@ -188,6 +192,13 @@ private:
     // CSLAM / world transform
     std::atomic<bool> m_bCslamLoadAttempted{false};
     std::atomic<bool> m_bWorldTransformActive{false};
+
+    // Universe persistence (guarded by m_universeMutex for LoadConfig/RunFrame safety)
+    std::mutex m_universeMutex;
+    universe_keeper::UniverseKeeper m_universeKeeper;
+    std::atomic<bool> m_headOverrideEnabled{false};
+    double m_lastUniverseWriteErrLog{0.0};
+    void MaintainUniverseId();
 
     std::string m_sSerialNumber;
     std::string m_sModelNumber;
