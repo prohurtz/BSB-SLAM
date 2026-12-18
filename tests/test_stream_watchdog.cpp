@@ -57,7 +57,20 @@ int main() {
         assert(wd.Evaluate(10.5, 10.49, 10.49, 10.49, 200) == StallReason::ConsecutivePoseFailures);
     }
 
-    // 7. Reset clears previous epoch timestamp cleanly.
+    // 7. getPose failures while SLAM is still initializing (callbacks arriving, no valid pose
+    //    yet) must not tear the session down; after the startup grace they do.
+    {
+        StreamWatchdog wd;
+        wd.Reset(10.0);
+        assert(wd.Evaluate(11.0, 10.99, 0.0, 0.0, 200) == StallReason::None);
+        assert(wd.Evaluate(14.9, 14.89, 0.0, 0.0, 5000) == StallReason::None);
+        assert(wd.Evaluate(15.1, 15.09, 0.0, 0.0, 5000) == StallReason::ConsecutivePoseFailures);
+        // A reconnect starts a new grace period.
+        wd.Reset(16.0);
+        assert(wd.Evaluate(17.0, 16.99, 0.0, 0.0, 200) == StallReason::None);
+    }
+
+    // 8. Reset clears previous epoch timestamp cleanly.
     {
         StreamWatchdog wd;
         wd.Reset(10.0);

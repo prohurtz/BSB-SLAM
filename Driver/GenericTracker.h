@@ -208,6 +208,8 @@ private:
     universe_keeper::UniverseKeeper m_universeKeeper;
     std::atomic<bool> m_headOverrideEnabled{false};
     double m_lastUniverseWriteErrLog{0.0};
+    double m_lastUniverseRestoreLog{0.0};  // RunFrame thread only
+    int m_universeRestoresSinceLog{0};     // RunFrame thread only
     void MaintainUniverseId();
 
     std::string m_sSerialNumber;

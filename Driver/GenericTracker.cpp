@@ -234,11 +234,14 @@ void CGenericTracker::TeardownSdk(bool publishDisconnectedPose)
     // Bump epoch first so late SDK callbacks from the dying session cannot
     // overwrite m_lastCallbackTime or wake the pose thread for a new epoch.
     m_connectionEpoch.fetch_add(1, std::memory_order_acq_rel);
-    m_bSlamReady.store(false, std::memory_order_release);
+    // Sequentially consistent on purpose: PoseTick sets its in-flight flag and then reads
+    // m_bSlamReady, while this clears m_bSlamReady and then reads the flag. With weaker
+    // ordering both sides could miss the other's store and getPose() could run during stop().
+    m_bSlamReady.store(false);
     m_poseWakeCv.notify_all();
 
     // Wait briefly for any in-flight PoseTick::getPose() to exit before calling stop().
-    for (int i = 0; i < 50 && m_poseTickInFlight.load(std::memory_order_acquire); ++i) {
+    for (int i = 0; i < 50 && m_poseTickInFlight.load(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
@@ -400,6 +403,7 @@ void CGenericTracker::InitThreadFunction()
             retryDelayMs = 1000;
             m_bReconnectRequested.store(false, std::memory_order_relaxed);
             watchdog.Reset(SteadyNowSeconds());
+            bool imuRegistrationTried = false;
 
             // Supervise the active connection: register IMU leveling once settled, and
             // detect USB disconnect/re-enumeration or SDK stream stalls for automatic recovery.
@@ -408,7 +412,10 @@ void CGenericTracker::InitThreadFunction()
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if (m_bStopInitThread) break;
 
-                if (m_bSettled.load(std::memory_order_acquire) && m_imuCallbackId < 0) {
+                // One attempt per connection: a device without an accelerometer stream
+                // would otherwise be retried, and logged, on every pass of this loop.
+                if (!imuRegistrationTried && m_bSettled.load(std::memory_order_acquire)) {
+                    imuRegistrationTried = true;
                     RegisterImuCallback();
                 }
 
@@ -523,6 +530,7 @@ void CGenericTracker::TryLoadCslamMap()
 
     // The filebuf must stay alive until the SDK's async done-callback fires; the
     // shared_ptr captured in the lambda guarantees that.
+    const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
     bool ok = slam->loadMapAndSwitchToCslam(
         *fb,
         [this, fb](int status) {
@@ -539,7 +547,10 @@ void CGenericTracker::TryLoadCslamMap()
                 Log("CSLAM: map load FAILED (status=%d); staying on per-session map.", status);
             }
         },
-        [this](float pct) {
+        [this, epoch](float pct) {
+            // A late report from a session that has since been torn down says nothing about
+            // the new session, which starts in a fresh frame until it relocalizes itself.
+            if (m_connectionEpoch.load(std::memory_order_acquire) != epoch) return;
             // Fires periodically with the current reference-map usage. Treat the session
             // as relocalized -- and the persisted world transform as applicable -- only
             // once the SDK is genuinely matching against the reference map. Never
@@ -590,12 +601,13 @@ void CGenericTracker::SaveCslamMap()
     }
 
     Log("SAVE_MAP: saving CSLAM reference map to %s ...", mapPath.c_str());
+    const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
     bool ok = slam->saveMapAndSwitchToCslam(
         *fb,
-        [this, fb](int status, int quality) {
+        [this, fb, epoch](int status, int quality) {
             fb->close();
             Log("SAVE_MAP: done-callback status=%d quality=%d", status, quality);
-            if (status >= 0) {
+            if (status >= 0 && m_connectionEpoch.load(std::memory_order_acquire) == epoch) {
                 // We just switched to CSLAM on the map we saved: current frame IS the
                 // reference frame, so a world calibration from this session is valid.
                 m_bWorldTransformActive.store(true);
@@ -713,8 +725,16 @@ void CGenericTracker::MaintainUniverseId()
         const auto writeErr = vr::VRProperties()->SetUint64Property(
             hmdContainer, vr::Prop_CurrentUniverseId_Uint64, decision.universeId);
         if (writeErr == vr::TrackedProp_Success) {
-            Log("Universe: restored HMD Prop_CurrentUniverseId_Uint64 from 0 to %llu (preventing C200 Room Setup alert).",
-                static_cast<unsigned long long>(decision.universeId));
+            // driver_lighthouse may clear the ID again as often as every frame, so report
+            // restores in batches instead of once per write.
+            ++m_universeRestoresSinceLog;
+            const double now = SteadyNowSeconds();
+            if (now - m_lastUniverseRestoreLog > 10.0) {
+                Log("Universe: restored HMD Prop_CurrentUniverseId_Uint64 from 0 to %llu (preventing C200 Room Setup alert; %d restore(s) since last report).",
+                    static_cast<unsigned long long>(decision.universeId), m_universeRestoresSinceLog);
+                m_lastUniverseRestoreLog = now;
+                m_universeRestoresSinceLog = 0;
+            }
         } else {
             const double now = SteadyNowSeconds();
             if (now - m_lastUniverseWriteErrLog > 10.0) {
@@ -786,11 +806,12 @@ void CGenericTracker::PoseTick()
 {
     struct ScopedInFlight {
         std::atomic<bool>& flag;
-        explicit ScopedInFlight(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
-        ~ScopedInFlight() { flag.store(false, std::memory_order_release); }
+        explicit ScopedInFlight(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+        ~ScopedInFlight() { flag.store(false); }
     } inFlight(m_poseTickInFlight);
 
-    if (!m_bSlamReady.load(std::memory_order_acquire)) return;
+    // Sequentially consistent to pair with TeardownSdk; see the comment there.
+    if (!m_bSlamReady.load()) return;
     auto slam = GetSlam();
     if (!slam) return;
 

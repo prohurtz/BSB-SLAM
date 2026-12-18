@@ -29,7 +29,9 @@ struct Config {
     // after previously succeeding, reconnect after this many seconds.
     double pollingStallSeconds{2.5};
 
-    // Trigger reconnect if getPose() returns false this many times in a row.
+    // Trigger reconnect if getPose() returns false this many times in a row. Failures
+    // during startup are expected while SLAM initializes, so they only count once the
+    // connection has produced a valid pose or initialStreamTimeoutSeconds has passed.
     int maxConsecutivePoseFailures{200};
 };
 
@@ -52,7 +54,9 @@ public:
         double lastValidPoseSeconds,
         int consecutivePoseFailures) const
     {
-        if (consecutivePoseFailures >= m_cfg.maxConsecutivePoseFailures) {
+        const bool pastStartup = lastValidPoseSeconds > 0.0 || m_connectedAt <= 0.0 ||
+            (nowSeconds - m_connectedAt) >= m_cfg.initialStreamTimeoutSeconds;
+        if (pastStartup && consecutivePoseFailures >= m_cfg.maxConsecutivePoseFailures) {
             return StallReason::ConsecutivePoseFailures;
         }
 
