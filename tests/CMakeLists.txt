@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(BeyondSLAMTests LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 enable_testing()
-foreach(name angular_velocity floor_estimator floor_level stereo_frame calibration_tracker)
+foreach(name angular_velocity floor_estimator floor_level stereo_frame calibration_tracker universe_keeper stream_watchdog)
     add_executable(${name}_tests test_${name}.cpp)
     target_include_directories(${name}_tests PRIVATE ../Driver/openvr-master/headers)
     # Several tests use assert; retain assertions in Release builds.

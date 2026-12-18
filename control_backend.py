@@ -21,6 +21,7 @@ ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) el
 OVERRIDE_KEY = "/devices/BSB-SLAM/SLAM_TRACKER_001"
 MOUNT_PROFILE = json.loads((ROOT / "profiles/beyond-cover-xr50.json").read_text(encoding="utf-8"))
 MOUNT_KEYS = ("offset_x", "offset_y", "offset_z", "offset_qw", "offset_qx", "offset_qy", "offset_qz")
+CALIBRATION_VERSION = 2  # Coordinate basis of the mount offsets; matches the driver's kCalibrationVersion.
 
 
 def saved_tracking_settings(steam):
@@ -49,7 +50,7 @@ def save_mount_offline(position, rotation):
     if not isinstance(settings, dict):
         raise RuntimeError("SteamVR BSB-SLAM settings are not an object")
     settings.update(zip(MOUNT_KEYS, position + rotation))
-    settings["calibration_version"] = 2
+    settings["calibration_version"] = CALIBRATION_VERSION
     shutil.copy2(path, str(path) + ".before-mount-offsets.bak")
     temporary = Path(str(path) + ".bsb-slam.tmp")
     try:
@@ -304,6 +305,42 @@ def setup_operation(function):
     return locked
 
 
+def registered_drivers(data):
+    """Parse OpenVR's path registry, returning it with its list of external driver folders."""
+    try:
+        document = json.loads(data.decode("utf-8-sig"))
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError("SteamVR driver registry is invalid. Repair SteamVR before retrying") from exc
+    drivers = document.get("external_drivers") if isinstance(document, dict) else ""
+    if drivers is None:
+        drivers = []  # SteamVR writes null until the first external driver is added.
+    if not isinstance(drivers, list) or not all(isinstance(entry, str) for entry in drivers):
+        raise RuntimeError("SteamVR driver registry is invalid. Repair SteamVR before retrying")
+    return document, drivers
+
+
+def same_folder(entry, target):
+    try:
+        return Path(entry).resolve() == Path(target).resolve()
+    except (OSError, ValueError):
+        return False
+
+
+def register_driver(registry, target, present=True):
+    """List or unlist a driver folder in OpenVR's path registry.
+
+    The file is edited directly instead of through SteamVR's vrpathreg.exe, because
+    `vrpathreg adddriver` also opens vrmonitor://driverinstalled. That starts SteamVR in
+    the middle of setup, which must run while SteamVR is closed.
+    """
+    document, drivers = registered_drivers(registry.read_bytes())
+    others = [entry for entry in drivers if not same_folder(entry, target)]
+    if present == (len(others) != len(drivers)):
+        return
+    document["external_drivers"] = others + [str(target)] if present else others
+    atomic_write(registry, json.dumps(document, indent="\t").encode("utf-8"))
+
+
 def driver_bundle():
     payload = ROOT / "payload/driver"
     return payload if payload.is_dir() else ROOT / "driver"
@@ -320,8 +357,7 @@ def install_driver(enable_tracking=False):
     target = driver_path()
     if not steamvr or not target:
         raise RuntimeError("Install Steam and SteamVR, open SteamVR once, then close it and retry")
-    tool = steamvr / "bin/win64/vrpathreg.exe"
-    if not tool.is_file():
+    if not (steamvr / "bin/win64/vrpathreg.exe").is_file():
         raise RuntimeError("Install SteamVR in Steam, or verify its files, then retry")
     settings_path = steam / "config/steamvr.vrsettings" if steam else None
     original_settings = None
@@ -359,15 +395,11 @@ def install_driver(enable_tracking=False):
     if legacy.exists() and legacy_backup.exists():
         raise RuntimeError("Two legacy driver folders exist. Move the old backup out of SteamVR before retrying")
     registry = openvr_registry()
-    original_registry = registry.read_bytes() if registry.exists() else None
+    if not registry.is_file():
+        raise RuntimeError("SteamVR's driver registry is missing. Open SteamVR once, close it, then retry")
     # Check the registry before modifying any driver or settings files.
-    if original_registry is not None:
-        try:
-            registered = json.loads(original_registry.decode("utf-8-sig"))
-        except (ValueError, UnicodeError) as exc:
-            raise RuntimeError("SteamVR driver registry is invalid. Repair SteamVR before retrying") from exc
-        if not isinstance(registered, dict) or not isinstance(registered.get("external_drivers", []), list):
-            raise RuntimeError("SteamVR driver registry is invalid. Repair SteamVR before retrying")
+    original_registry = registry.read_bytes()
+    registered_drivers(original_registry)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="driver-setup-", dir=target.parent))
     previous = staging / "previous"
@@ -398,12 +430,9 @@ def install_driver(enable_tracking=False):
             legacy.rename(legacy_backup)
             migrated = True
         registration_attempted = True
-        subprocess.run([str(tool), "adddriver", str(target)], cwd=tool.parent, timeout=15,
-                       capture_output=True, text=True, check=True,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        registered = json.loads(registry.read_text(encoding="utf-8-sig"))
-        if not any(Path(entry).resolve() == target.resolve() for entry in registered.get("external_drivers", [])):
-            raise RuntimeError("SteamVR did not register the driver. Verify SteamVR files and retry")
+        register_driver(registry, target)
+        if not any(same_folder(entry, target) for entry in registered_drivers(registry.read_bytes())[1]):
+            raise RuntimeError("The driver registration was not saved. Check that SteamVR's files can be changed and retry")
         if enable_tracking:
             if steamvr_running() or settings_path.read_bytes() != original_settings:
                 raise RuntimeError("SteamVR started or its settings changed during setup. Close it and retry")
@@ -417,11 +446,8 @@ def install_driver(enable_tracking=False):
         try:
             if settings_changed:
                 atomic_write(settings_path, original_settings)
-            if registration_attempted:
-                if original_registry is None:
-                    registry.unlink(missing_ok=True)
-                else:
-                    atomic_write(registry, original_registry)
+            if registration_attempted and registry.read_bytes() != original_registry:
+                atomic_write(registry, original_registry)
             if migrated:
                 legacy_backup.rename(legacy)
             if changed:
@@ -447,11 +473,9 @@ def unregister_driver():
     steam = steam_root()
     if steam and (steam / "config/steamvr.vrsettings").is_file():
         set_override(False)
-    root = steamvr_root(steam)
     target = driver_path()
-    if root and target and (root / "bin/win64/vrpathreg.exe").is_file():
-        subprocess.run([str(root / "bin/win64/vrpathreg.exe"), "removedriver", str(target)],
-                       capture_output=True, text=True, timeout=15, check=True)
+    if target and openvr_registry().is_file():
+        register_driver(openvr_registry(), target, present=False)
 
 
 def values(payload, key, count, limit, quaternion=False):

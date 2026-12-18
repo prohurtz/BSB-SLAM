@@ -1,9 +1,12 @@
 """Home progression, validated inputs, and observable action results."""
+import json
 import math
 from pathlib import Path
 from typing import NamedTuple
 
-from control_backend import MOUNT_KEYS
+from control_backend import CALIBRATION_VERSION, MOUNT_KEYS
+
+CALIBRATION_SCHEMA = "beyond-slam/mount-calibration/v1"
 
 
 class SetupStep(NamedTuple):
@@ -149,6 +152,43 @@ def parse_mount(texts):
     if not .95 <= sum(x * x for x in values[3:]) <= 1.05:
         raise ValueError("Rotation must be a unit quaternion. Check W, X, Y, and Z.")
     return {"position": values[:3], "rotation": values[3:]}
+
+
+def calibration_document(name, position, rotation):
+    """A mount calibration to save as a file, in the same shape as the bundled mount profile."""
+    return {"schema": CALIBRATION_SCHEMA, "name": name, "calibration_version": CALIBRATION_VERSION,
+            "position_unit": "m", "rotation_order": "wxyz",
+            "position": [float(x) for x in position], "rotation": [float(x) for x in rotation]}
+
+
+def parse_calibration(text):
+    """Validate a mount calibration file. Returns its name and the offsets to apply."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        document = None
+    if (not isinstance(document, dict) or document.get("schema", CALIBRATION_SCHEMA) != CALIBRATION_SCHEMA
+            or "position" not in document or "rotation" not in document):
+        raise ValueError("This file isn't a Beyond-SLAM mount calibration.")
+    version = document.get("calibration_version")
+    if isinstance(version, bool) or version != CALIBRATION_VERSION:
+        # The version names the coordinate basis; offsets from another basis would be wrong here.
+        raise ValueError("This calibration was made for a different version of Beyond-SLAM and can't be used.")
+
+    def numbers(key, count, limit, problem):
+        raw = document[key]
+        if (not isinstance(raw, list) or len(raw) != count
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in raw)
+                or any(abs(x) > limit or not math.isfinite(x) for x in raw)):
+            raise ValueError(problem)
+        return [float(x) for x in raw]
+
+    position = numbers("position", 3, 2, "The calibration's position must be three numbers from -2 to 2 meters.")
+    rotation = numbers("rotation", 4, 1, "The calibration's rotation must be a unit quaternion (W, X, Y, Z).")
+    if not .95 <= sum(x * x for x in rotation) <= 1.05:
+        raise ValueError("The calibration's rotation must be a unit quaternion (W, X, Y, Z).")
+    name = document.get("name")
+    return (name.strip()[:80] if isinstance(name, str) else ""), {"position": position, "rotation": rotation}
 
 
 def _multiply(a, b):

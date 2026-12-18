@@ -79,6 +79,15 @@ public:
         if (m_id != vr::k_unTrackedDeviceIndexInvalid)
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_id, m_pose, sizeof(m_pose));
     }
+    void SetUniverseId(uint64_t universeId)
+    {
+        if (universeId == 0) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_id == vr::k_unTrackedDeviceIndexInvalid) return;
+        auto container = vr::VRProperties()->TrackedDeviceToPropertyContainer(m_id);
+        if (container != vr::k_ulInvalidPropertyContainer)
+            vr::VRProperties()->SetUint64Property(container, vr::Prop_CurrentUniverseId_Uint64, universeId);
+    }
 
 private:
     std::mutex m_mutex;

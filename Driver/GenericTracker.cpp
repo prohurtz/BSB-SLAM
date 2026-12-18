@@ -125,6 +125,14 @@ vr::EVRInitError CGenericTracker::Activate(uint32_t unObjectId)
 
     LoadConfig();
 
+    uint64_t initialUniverse = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_universeMutex);
+        initialUniverse = m_universeKeeper.ActiveUniverseId();
+    }
+    vr::VRProperties()->SetUint64Property(m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, initialUniverse);
+    if (m_calibrationTracker) m_calibrationTracker->SetUniverseId(initialUniverse);
+
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         Log("Failed to initialize Winsock");
@@ -145,89 +153,297 @@ vr::EVRInitError CGenericTracker::Activate(uint32_t unObjectId)
     return vr::VRInitError_None;
 }
 
+std::shared_ptr<xv::Device> CGenericTracker::GetDevice()
+{
+    std::lock_guard<std::mutex> lock(m_sdkMutex);
+    return m_pDevice;
+}
+
+std::shared_ptr<xv::Slam> CGenericTracker::GetSlam()
+{
+    std::lock_guard<std::mutex> lock(m_sdkMutex);
+    return m_pSlam;
+}
+
+bool CGenericTracker::SleepInterruptibleMs(int totalMs)
+{
+    const int steps = std::max(1, totalMs / 100);
+    for (int i = 0; i < steps; ++i) {
+        if (m_bStopInitThread) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return !m_bStopInitThread;
+}
+
+void CGenericTracker::StopCameraStream()
+{
+    int cbId = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_cameraMutex);
+        cbId = m_cameraCallbackId;
+        m_cameraCallbackId = -1;
+    }
+    if (cbId >= 0) {
+        auto dev = GetDevice();
+        if (dev) {
+            try {
+                if (auto cams = dev->fisheyeCameras()) cams->unregisterCallback(cbId);
+            } catch (...) {}
+        }
+    }
+    m_cameraStream.stop();
+}
+
+void CGenericTracker::ResetSessionTrackingState()
+{
+    m_bSettled.store(false);
+    m_settleCounter.store(0);
+    m_bFloorCaptured.store(false);
+    m_bWorldTransformActive.store(false);
+    m_bCslamLoadAttempted.store(false);
+    m_floorAdjustY.store(0.0);
+    m_floorScanStatus.store(0);
+    {
+        std::lock_guard<std::mutex> lock(m_levelMutex);
+        m_level = floor_level::Level();
+    }
+    m_levelReady.store(false);
+    m_levelDegrees.store(0.0);
+    m_accelNormReport.store(0.0);
+    {
+        std::lock_guard<std::mutex> lock(m_imuMutex);
+        m_imuSamples = 0;
+        m_imuSum[0] = m_imuSum[1] = m_imuSum[2] = 0.0;
+    }
+    m_firstValidTime.store(0.0, std::memory_order_relaxed);
+    m_lastValidPoseTime.store(0.0, std::memory_order_relaxed);
+    m_confidenceMeaningful.store(false, std::memory_order_relaxed);
+    m_consecutivePoseFailures.store(0, std::memory_order_relaxed);
+    m_lastCallbackTime.store(0.0, std::memory_order_relaxed);
+    m_lastImuCallbackTime.store(0.0, std::memory_order_relaxed);
+    m_lastCallbackToSubmitMs.store(-1.0, std::memory_order_relaxed);
+    m_lastRawPoseAgeMs.store(-1.0, std::memory_order_relaxed);
+    m_lastConfidence.store(0.0, std::memory_order_relaxed);
+    m_angularFrame.store(0, std::memory_order_relaxed);
+    m_linearFrame.store(0, std::memory_order_relaxed);
+    m_bResetPoseThreadState.store(true, std::memory_order_release);
+}
+
+void CGenericTracker::TeardownSdk(bool publishDisconnectedPose)
+{
+    // Bump epoch first so late SDK callbacks from the dying session cannot
+    // overwrite m_lastCallbackTime or wake the pose thread for a new epoch.
+    m_connectionEpoch.fetch_add(1, std::memory_order_acq_rel);
+    // Sequentially consistent on purpose: PoseTick sets its in-flight flag and then reads
+    // m_bSlamReady, while this clears m_bSlamReady and then reads the flag. With weaker
+    // ordering both sides could miss the other's store and getPose() could run during stop().
+    m_bSlamReady.store(false);
+    m_poseWakeCv.notify_all();
+
+    // Wait briefly for any in-flight PoseTick::getPose() to exit before calling stop().
+    for (int i = 0; i < 50 && m_poseTickInFlight.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    StopCameraStream();
+
+    std::shared_ptr<xv::Device> dev;
+    std::shared_ptr<xv::Slam> slam;
+    int imuCbId = -1;
+    int slamCbId = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_sdkMutex);
+        dev = std::move(m_pDevice);
+        slam = std::move(m_pSlam);
+        imuCbId = m_imuCallbackId;
+        m_imuCallbackId = -1;
+        slamCbId = m_slamPoseCallbackId;
+        m_slamPoseCallbackId = -1;
+    }
+
+    if (imuCbId >= 0 && dev) {
+        try {
+            if (auto imu = dev->imuSensor()) imu->unregisterCallback(imuCbId);
+        } catch (...) {}
+    }
+
+    if (slam) {
+        Log("Stopping SLAM engine...");
+        try {
+            if (slamCbId >= 0) {
+                slam->unregisterCallback(slamCbId);
+            }
+            slam->stop();
+        } catch (...) {
+            Log("Exception while stopping SLAM engine.");
+        }
+        slam.reset();
+        Log("SLAM engine stopped.");
+    }
+    if (dev) {
+        try { dev.reset(); } catch (...) {}
+    }
+
+    if (publishDisconnectedPose && m_unObjectId != vr::k_unTrackedDeviceIndexInvalid) {
+        std::lock_guard<std::mutex> lock(m_poseMutex);
+        m_pose.deviceIsConnected = true;
+        m_pose.poseIsValid = false;
+        m_pose.result = vr::TrackingResult_Running_OutOfRange;
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_unObjectId, m_pose, sizeof(vr::DriverPose_t));
+        if (m_calibrationTracker) m_calibrationTracker->PublishStatus(m_pose);
+    }
+}
+
+bool CGenericTracker::ConnectSdk(bool isReconnect)
+{
+    ResetSessionTrackingState();
+
+    Log("%s: scanning for Xvisio devices...", isReconnect ? "Reconnect" : "Init");
+    auto devices = xv::getDevices(4.0, "", &m_bStopInitThread, xv::SlamStartMode::Normal, xv::DeviceSupport::ONLYUSB);
+    if (m_bStopInitThread) return false;
+    if (devices.empty()) {
+        Log("%s: no Xvisio devices found.", isReconnect ? "Reconnect" : "Init");
+        return false;
+    }
+
+    auto dev = devices.begin()->second;
+    if (!dev) {
+        Log("%s: failed to get first Xvisio device.", isReconnect ? "Reconnect" : "Init");
+        return false;
+    }
+    Log("Xvisio device found successfully: %s", dev->id().c_str());
+
+    auto pSlam = dev->slam();
+    if (!pSlam) {
+        Log("CRITICAL ERROR: The connected device does not support SLAM.");
+        return false;
+    }
+    Log("SLAM interface acquired successfully.");
+
+    Log("Attempting to start SLAM engine...");
+    if (!pSlam->start(xv::Slam::Mode::Mixed)) {
+        Log("ERROR: Xvisio SLAM start(Mixed) returned false.");
+        return false;
+    }
+    Log("SUCCESS: Xvisio SLAM engine started in Mixed mode.");
+
+    const uint64_t epoch = m_connectionEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    // The filtered Mixed-mode callback fires for every received IMU sample. Keep
+    // the SDK callback extremely small: it only wakes our pose thread, which then
+    // calls the supported getPose(prediction) API outside the SDK callback thread.
+    const int slamCbId = pSlam->registerCallback([this, epoch](const xv::Pose& raw) {
+        if (m_connectionEpoch.load(std::memory_order_acquire) != epoch) return;
+        const double now = SteadyNowSeconds();
+        m_lastCallbackTime.store(now, std::memory_order_relaxed);
+        const double age = now - raw.hostTimestamp();
+        if (std::isfinite(age) && age > -0.05 && age < 0.5)
+            m_lastRawPoseAgeMs.store(age * 1000.0, std::memory_order_relaxed);
+        m_poseWakeSequence.fetch_add(1, std::memory_order_release);
+        m_poseWakeCv.notify_one();
+    });
+    Log("Registered filtered IMU-rate SLAM wake callback (id=%d, epoch=%llu).",
+        slamCbId, static_cast<unsigned long long>(epoch));
+
+    {
+        std::lock_guard<std::mutex> lock(m_sdkMutex);
+        m_pDevice = dev;
+        m_pSlam = pSlam;
+        m_slamPoseCallbackId = slamCbId;
+        m_imuCallbackId = -1;
+    }
+    m_bSlamReady.store(true, std::memory_order_release);
+
+    // If a persisted CSLAM reference map exists, load it so this session's poses land
+    // in the same map frame the one-time base-station calibration was done in.
+    TryLoadCslamMap();
+    return true;
+}
+
 void CGenericTracker::InitThreadFunction()
 {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    Log("InitThreadFunction started.");
+    Log("InitThreadFunction started (connection supervisor active).");
     try
     {
-        // Delay Xvisio SDK initialization by 12 seconds to avoid USB HID contention
+        // Delay initial Xvisio SDK initialization by 12 seconds to avoid USB HID contention
         // with SteamVR's Lighthouse and HMD driver startup sequence.
         // If xvsdk scans HID devices while SteamVR is configuring them, it can crash.
         Log("Delaying Xvisio USB initialization by 12 seconds to prevent HID conflicts...");
-        for (int i = 0; i < 120; ++i) {
-            if (m_bStopInitThread) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-
-        Log("Attempting to get Xvisio devices in background thread...");
-        auto devices = xv::getDevices(10.0, "", &m_bStopInitThread, xv::SlamStartMode::Normal, xv::DeviceSupport::ONLYUSB);
-
-        if (m_bStopInitThread)
-        {
-            Log("InitThread aborted.");
+        if (!SleepInterruptibleMs(12000)) {
             if (SUCCEEDED(hr)) CoUninitialize();
+            Log("InitThread aborted during startup delay.");
             return;
         }
 
-        if (devices.empty())
+        stream_watchdog::StreamWatchdog watchdog;
+        bool hasConnectedOnce = false;
+        int retryDelayMs = 1000;
+
+        while (!m_bStopInitThread)
         {
-            Log("No Xvisio devices found.");
-            if (SUCCEEDED(hr)) CoUninitialize();
-            return;
+            bool connected = false;
+            try {
+                connected = ConnectSdk(hasConnectedOnce);
+            } catch (const std::exception& e) {
+                Log("EXCEPTION during Xvisio connect: %s", e.what());
+                TeardownSdk(hasConnectedOnce);
+            } catch (...) {
+                Log("EXCEPTION (unknown) during Xvisio connect.");
+                TeardownSdk(hasConnectedOnce);
+            }
+
+            if (!connected) {
+                if (!SleepInterruptibleMs(retryDelayMs)) break;
+                retryDelayMs = std::min(retryDelayMs + 1000, 3000);
+                continue;
+            }
+
+            hasConnectedOnce = true;
+            retryDelayMs = 1000;
+            m_bReconnectRequested.store(false, std::memory_order_relaxed);
+            watchdog.Reset(SteadyNowSeconds());
+            bool imuRegistrationTried = false;
+
+            // Supervise the active connection: register IMU leveling once settled, and
+            // detect USB disconnect/re-enumeration or SDK stream stalls for automatic recovery.
+            while (!m_bStopInitThread)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (m_bStopInitThread) break;
+
+                // One attempt per connection: a device without an accelerometer stream
+                // would otherwise be retried, and logged, on every pass of this loop.
+                if (!imuRegistrationTried && m_bSettled.load(std::memory_order_acquire)) {
+                    imuRegistrationTried = true;
+                    RegisterImuCallback();
+                }
+
+                const bool manualReconnect = m_bReconnectRequested.exchange(false, std::memory_order_acq_rel);
+                const double now = SteadyNowSeconds();
+                const double lastCb = m_lastCallbackTime.load(std::memory_order_relaxed);
+                const double lastImuCb = m_lastImuCallbackTime.load(std::memory_order_relaxed);
+                const double lastValid = m_lastValidPoseTime.load(std::memory_order_relaxed);
+                const int poseFails = m_consecutivePoseFailures.load(std::memory_order_relaxed);
+                const auto stall = watchdog.Evaluate(now, lastCb, lastImuCb, lastValid, poseFails);
+
+                if (manualReconnect || stall != stream_watchdog::StallReason::None) {
+                    const double cbAgeMs = lastCb > 0.0 ? (now - lastCb) * 1000.0 : -1.0;
+                    const double imuAgeMs = lastImuCb > 0.0 ? (now - lastImuCb) * 1000.0 : -1.0;
+                    const int count = m_reconnectCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                    Log("XR50 connection recovery #%d triggered (%s; slam_cb_age_ms=%.0f, imu_cb_age_ms=%.0f, pose_failures=%d) -- reconnecting...",
+                        count,
+                        manualReconnect ? "manual RECONNECT" : stream_watchdog::StreamWatchdog::ReasonString(stall),
+                        cbAgeMs,
+                        imuAgeMs,
+                        poseFails);
+                    TeardownSdk(true);
+                    // Brief pause so Windows USB re-enumeration settles before scanning again.
+                    SleepInterruptibleMs(1000);
+                    break;
+                }
+            }
         }
-
-        m_pDevice = devices.begin()->second;
-        if (!m_pDevice)
-        {
-            Log("Failed to get first device.");
-            if (SUCCEEDED(hr)) CoUninitialize();
-            return;
-        }
-        Log("Xvisio device found successfully: %s", m_pDevice->id().c_str());
-
-        Log("Attempting to get SLAM interface...");
-        auto pSlam = m_pDevice->slam();
-        if (!pSlam)
-        {
-            Log("CRITICAL ERROR: The connected device does not support SLAM.");
-            if (SUCCEEDED(hr)) CoUninitialize();
-            return;
-        }
-        Log("SLAM interface acquired successfully.");
-
-        Log("Attempting to start SLAM engine...");
-        pSlam->start(xv::Slam::Mode::Mixed);
-
-        Log("SUCCESS: Xvisio SLAM engine started in Mixed mode.");
-
-        m_pSlam = pSlam; // Assign it now that it's started
-        // The filtered Mixed-mode callback fires for every received IMU sample. Keep
-        // the SDK callback extremely small: it only wakes our pose thread, which then
-        // calls the supported getPose(prediction) API outside the SDK callback thread.
-        // This avoids both the old 4 ms polling delay and the SDK crash seen when
-        // Pose::prediction() was called directly from its internal callback thread.
-        m_slamPoseCallbackId = m_pSlam->registerCallback([this](const xv::Pose& raw) {
-            const double now = SteadyNowSeconds();
-            m_lastCallbackTime.store(now, std::memory_order_relaxed);
-            const double age = now - raw.hostTimestamp();
-            if (std::isfinite(age) && age > -0.05 && age < 0.5)
-                m_lastRawPoseAgeMs.store(age * 1000.0, std::memory_order_relaxed);
-            m_poseWakeSequence.fetch_add(1, std::memory_order_release);
-            m_poseWakeCv.notify_one();
-        });
-        Log("Registered filtered IMU-rate SLAM wake callback (id=%d).", m_slamPoseCallbackId);
-        m_bSlamReady.store(true, std::memory_order_release); // Publish after m_pSlam is fully assigned
-
-        // If a persisted CSLAM reference map exists, load it so this session's poses land
-        // in the same map frame the one-time base-station calibration was done in.
-        TryLoadCslamMap();
-
-        // Continuous leveling reads the accelerometer. Subscribe only once SLAM has
-        // settled so its proven startup sequence is untouched.
-        for (int i = 0; i < 1200 && !m_bStopInitThread && !m_bSettled.load(); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!m_bStopInitThread && m_bSettled.load()) RegisterImuCallback();
     }
     catch (const std::exception& e)
     {
@@ -238,6 +454,7 @@ void CGenericTracker::InitThreadFunction()
         Log("CRITICAL EXCEPTION (Unknown) in InitThread");
     }
 
+    TeardownSdk(false);
     if (SUCCEEDED(hr)) {
         CoUninitialize();
     }
@@ -246,10 +463,19 @@ void CGenericTracker::InitThreadFunction()
 
 void CGenericTracker::RegisterImuCallback()
 {
-    if (m_imuCallbackId >= 0 || !m_pDevice) return;
+    auto dev = GetDevice();
+    if (!dev) return;
+    {
+        std::lock_guard<std::mutex> lock(m_sdkMutex);
+        if (m_imuCallbackId >= 0) return;
+    }
+    int cbId = -1;
     try {
-        if (auto imu = m_pDevice->imuSensor()) {
-            m_imuCallbackId = imu->registerCallback([this](const xv::Imu& sample) {
+        if (auto imu = dev->imuSensor()) {
+            const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
+            cbId = imu->registerCallback([this, epoch](const xv::Imu& sample) {
+                if (m_connectionEpoch.load(std::memory_order_acquire) != epoch) return;
+                m_lastImuCallbackTime.store(SteadyNowSeconds(), std::memory_order_relaxed);
                 const auto& a = sample.accel;
                 if (!std::isfinite(a[0]) || !std::isfinite(a[1]) || !std::isfinite(a[2])) return;
                 std::lock_guard<std::mutex> lock(m_imuMutex);
@@ -257,9 +483,13 @@ void CGenericTracker::RegisterImuCallback()
                 ++m_imuSamples;
             });
         }
-    } catch (...) { m_imuCallbackId = -1; }
+    } catch (...) { cbId = -1; }
+    {
+        std::lock_guard<std::mutex> lock(m_sdkMutex);
+        m_imuCallbackId = cbId;
+    }
     Log("Leveling: accelerometer callback %s (id=%d).",
-        m_imuCallbackId >= 0 ? "registered" : "unavailable", m_imuCallbackId);
+        cbId >= 0 ? "registered" : "unavailable", cbId);
 }
 
 void CGenericTracker::TryLoadCslamMap()
@@ -292,9 +522,16 @@ void CGenericTracker::TryLoadCslamMap()
     m_bCslamLoadAttempted = true;
     Log("CSLAM: loading reference map from %s ...", mapPath.c_str());
 
+    auto slam = GetSlam();
+    if (!slam) {
+        fb->close();
+        return;
+    }
+
     // The filebuf must stay alive until the SDK's async done-callback fires; the
     // shared_ptr captured in the lambda guarantees that.
-    bool ok = m_pSlam->loadMapAndSwitchToCslam(
+    const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
+    bool ok = slam->loadMapAndSwitchToCslam(
         *fb,
         [this, fb](int status) {
             fb->close();
@@ -310,7 +547,10 @@ void CGenericTracker::TryLoadCslamMap()
                 Log("CSLAM: map load FAILED (status=%d); staying on per-session map.", status);
             }
         },
-        [this](float pct) {
+        [this, epoch](float pct) {
+            // A late report from a session that has since been torn down says nothing about
+            // the new session, which starts in a fresh frame until it relocalizes itself.
+            if (m_connectionEpoch.load(std::memory_order_acquire) != epoch) return;
             // Fires periodically with the current reference-map usage. Treat the session
             // as relocalized -- and the persisted world transform as applicable -- only
             // once the SDK is genuinely matching against the reference map. Never
@@ -353,13 +593,21 @@ void CGenericTracker::SaveCslamMap()
         return;
     }
 
+    auto slam = GetSlam();
+    if (!slam) {
+        Log("SAVE_MAP ignored: SLAM handle unavailable.");
+        fb->close();
+        return;
+    }
+
     Log("SAVE_MAP: saving CSLAM reference map to %s ...", mapPath.c_str());
-    bool ok = m_pSlam->saveMapAndSwitchToCslam(
+    const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
+    bool ok = slam->saveMapAndSwitchToCslam(
         *fb,
-        [this, fb](int status, int quality) {
+        [this, fb, epoch](int status, int quality) {
             fb->close();
             Log("SAVE_MAP: done-callback status=%d quality=%d", status, quality);
-            if (status >= 0) {
+            if (status >= 0 && m_connectionEpoch.load(std::memory_order_acquire) == epoch) {
                 // We just switched to CSLAM on the map we saved: current frame IS the
                 // reference frame, so a world calibration from this session is valid.
                 m_bWorldTransformActive.store(true);
@@ -408,33 +656,7 @@ void CGenericTracker::Deactivate()
         Log("UDP thread joined.");
     }
 
-    if (m_imuCallbackId >= 0 && m_pDevice)
-    {
-        try {
-            if (auto imu = m_pDevice->imuSensor()) imu->unregisterCallback(m_imuCallbackId);
-        } catch (...) {}
-        m_imuCallbackId = -1;
-    }
-
-    if (m_pSlam)
-    {
-        Log("Stopping SLAM engine...");
-        try {
-            if (m_slamPoseCallbackId >= 0) {
-                m_pSlam->unregisterCallback(m_slamPoseCallbackId);
-                m_slamPoseCallbackId = -1;
-            }
-            m_pSlam->stop();
-        } catch (...) {
-            Log("Exception while stopping SLAM engine.");
-        }
-        m_pSlam.reset();
-        Log("SLAM engine stopped.");
-    }
-    if (m_pDevice)
-    {
-        m_pDevice.reset();
-    }
+    TeardownSdk(false);
     WSACleanup();
 
     m_unObjectId = vr::k_unTrackedDeviceIndexInvalid;
@@ -465,6 +687,80 @@ void CGenericTracker::RunFrame()
 {
     // Pose acquisition and submission now live on the dedicated ~250 Hz pose thread
     // (PoseThreadFunction) so tracking is not quantized to SteamVR's RunFrame cadence.
+    MaintainUniverseId();
+}
+
+void CGenericTracker::MaintainUniverseId()
+{
+    if (!m_headOverrideEnabled.load(std::memory_order_relaxed)) return;
+    if (!vr::VRProperties()) return;
+
+    const auto hmdContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+    if (hmdContainer == vr::k_ulInvalidPropertyContainer) return;
+
+    vr::ETrackedPropertyError classErr = vr::TrackedProp_Success;
+    const int32_t devClass = vr::VRProperties()->GetInt32Property(hmdContainer, vr::Prop_DeviceClass_Int32, &classErr);
+    if (classErr != vr::TrackedProp_Success || devClass != vr::TrackedDeviceClass_HMD) return;
+
+    vr::ETrackedPropertyError curErr = vr::TrackedProp_Success;
+    const uint64_t hmdCurrent = vr::VRProperties()->GetUint64Property(
+        hmdContainer, vr::Prop_CurrentUniverseId_Uint64, &curErr);
+    const uint64_t currentVal = (curErr == vr::TrackedProp_Success) ? hmdCurrent : 0;
+
+    vr::ETrackedPropertyError prevErr = vr::TrackedProp_Success;
+    const uint64_t hmdPrev = vr::VRProperties()->GetUint64Property(
+        hmdContainer, vr::Prop_PreviousUniverseId_Uint64, &prevErr);
+    const uint64_t prevVal = (prevErr == vr::TrackedProp_Success) ? hmdPrev : 0;
+
+    universe_keeper::Decision decision;
+    {
+        std::lock_guard<std::mutex> lock(m_universeMutex);
+        decision = m_universeKeeper.Update(currentVal, prevVal);
+    }
+
+    if (decision.adoptedExternalUniverse) {
+        Log("Universe: latched HMD universe ID %llu.", static_cast<unsigned long long>(decision.universeId));
+    }
+    if (decision.shouldWriteHmd) {
+        const auto writeErr = vr::VRProperties()->SetUint64Property(
+            hmdContainer, vr::Prop_CurrentUniverseId_Uint64, decision.universeId);
+        if (writeErr == vr::TrackedProp_Success) {
+            // driver_lighthouse may clear the ID again as often as every frame, so report
+            // restores in batches instead of once per write.
+            ++m_universeRestoresSinceLog;
+            const double now = SteadyNowSeconds();
+            if (now - m_lastUniverseRestoreLog > 10.0) {
+                Log("Universe: restored HMD Prop_CurrentUniverseId_Uint64 from 0 to %llu (preventing C200 Room Setup alert; %d restore(s) since last report).",
+                    static_cast<unsigned long long>(decision.universeId), m_universeRestoresSinceLog);
+                m_lastUniverseRestoreLog = now;
+                m_universeRestoresSinceLog = 0;
+            }
+        } else {
+            const double now = SteadyNowSeconds();
+            if (now - m_lastUniverseWriteErrLog > 10.0) {
+                m_lastUniverseWriteErrLog = now;
+                Log("Universe: failed to set HMD Prop_CurrentUniverseId_Uint64 to %llu (err=%d).",
+                    static_cast<unsigned long long>(decision.universeId), static_cast<int>(writeErr));
+            }
+        }
+    }
+    if (decision.shouldSyncTrackers) {
+        if (m_ulPropertyContainer != vr::k_ulInvalidPropertyContainer) {
+            vr::VRProperties()->SetUint64Property(
+                m_ulPropertyContainer, vr::Prop_CurrentUniverseId_Uint64, decision.universeId);
+        }
+        if (m_calibrationTracker) {
+            m_calibrationTracker->SetUniverseId(decision.universeId);
+        }
+    }
+    if (decision.shouldPersist && vr::VRSettings()) {
+        vr::EVRSettingsError setErr = vr::VRSettingsError_None;
+        const std::string val = std::to_string(decision.universeId);
+        vr::VRSettings()->SetString("BSB-SLAM", "universe_id", val.c_str(), &setErr);
+        if (setErr == vr::VRSettingsError_None) {
+            Log("Universe: persisted universe_id=%s to steamvr.vrsettings.", val.c_str());
+        }
+    }
 }
 
 void CGenericTracker::PoseThreadFunction()
@@ -508,6 +804,22 @@ void CGenericTracker::PoseThreadFunction()
 
 void CGenericTracker::PoseTick()
 {
+    struct ScopedInFlight {
+        std::atomic<bool>& flag;
+        explicit ScopedInFlight(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+        ~ScopedInFlight() { flag.store(false); }
+    } inFlight(m_poseTickInFlight);
+
+    // Sequentially consistent to pair with TeardownSdk; see the comment there.
+    if (!m_bSlamReady.load()) return;
+    auto slam = GetSlam();
+    if (!slam) return;
+
+    if (m_bResetPoseThreadState.exchange(false, std::memory_order_acq_rel)) {
+        m_angularSelector = angular_velocity::Selector();
+        m_linearSelector = angular_velocity::LinearSelector();
+    }
+
     const double requestStart = SteadyNowSeconds();
     const double callbackTime = m_lastCallbackTime.load(std::memory_order_relaxed);
 
@@ -518,7 +830,8 @@ void CGenericTracker::PoseTick()
         std::lock_guard<std::mutex> lock(m_configMutex);
         prediction = m_config.prediction_s;
     }
-    const bool warmedUp = (m_firstValidTime > 0.0) && (requestStart - m_firstValidTime > 5.0);
+    const double firstValid = m_firstValidTime.load(std::memory_order_relaxed);
+    const bool warmedUp = (firstValid > 0.0) && (requestStart - firstValid > 5.0);
     if (!warmedUp) prediction = 0.0;
     prediction = std::max(0.0, std::min(prediction, 0.05));
 
@@ -526,11 +839,11 @@ void CGenericTracker::PoseTick()
     bool ok = false;
     double appliedPrediction = prediction;
     double poseRequestStart = requestStart;
-    try { ok = m_pSlam->getPose(slam_pose, prediction); } catch (...) { ok = false; }
+    try { ok = slam->getPose(slam_pose, prediction); } catch (...) { ok = false; }
     if (!ok && prediction > 0.0) {
         appliedPrediction = 0.0;
         poseRequestStart = SteadyNowSeconds();
-        try { ok = m_pSlam->getPose(slam_pose, 0.0); } catch (...) { ok = false; }
+        try { ok = slam->getPose(slam_pose, 0.0); } catch (...) { ok = false; }
     }
 
     const double requestEnd = SteadyNowSeconds();
@@ -539,6 +852,7 @@ void CGenericTracker::PoseTick()
 
     if (!ok)
     {
+        m_consecutivePoseFailures.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(m_poseMutex);
         m_pose.poseIsValid = false;
         m_pose.result = vr::TrackingResult_Calibrating_InProgress;
@@ -547,6 +861,7 @@ void CGenericTracker::PoseTick()
         if (m_calibrationTracker) m_calibrationTracker->PublishStatus(m_pose);
         return;
     }
+    m_consecutivePoseFailures.store(0, std::memory_order_relaxed);
 
     // The SDK contract says getPose(p, dt) returns the pose at "now + dt".
     // Use the call midpoint as the best estimate of that internal "now". The
@@ -589,11 +904,14 @@ void CGenericTracker::PoseTick()
     // --- Confidence gating -------------------------------------------------------
     // confidence() is documented as [0,1] with 0 == lost, but some firmwares never
     // populate it. Only trust "0 == lost" after we have seen a nonzero value once.
-    static thread_local bool s_confidenceMeaningful = false;
-    if (d.confidence > 0.0) s_confidenceMeaningful = true;
-    const bool lost = s_confidenceMeaningful && d.confidence <= 0.0;
+    if (d.confidence > 0.0) m_confidenceMeaningful.store(true, std::memory_order_relaxed);
+    const bool lost = m_confidenceMeaningful.load(std::memory_order_relaxed) && d.confidence <= 0.0;
 
-    if (m_firstValidTime <= 0.0 && !lost) m_firstValidTime = requestEnd;
+    if (!lost) {
+        if (m_firstValidTime.load(std::memory_order_relaxed) <= 0.0)
+            m_firstValidTime.store(requestEnd, std::memory_order_relaxed);
+        m_lastValidPoseTime.store(requestEnd, std::memory_order_relaxed);
+    }
 
     // --- Startup settle ----------------------------------------------------------
     // Don't publish (or capture the floor) until SLAM has produced ~1.5 s of
@@ -1068,6 +1386,28 @@ void CGenericTracker::LoadConfig()
     getF("head_height", cfg.head_height);
     getB("use_cslam", cfg.use_cslam);
 
+    {
+        char buf[64] = {0};
+        vr::VRSettings()->GetString("BSB-SLAM", "universe_id", buf, sizeof(buf), &err);
+        if (err == vr::VRSettingsError_None && buf[0] != '\0') {
+            try {
+                cfg.universe_id = std::stoull(buf);
+            } catch (...) {
+                cfg.universe_id = 0;
+            }
+        }
+    }
+    {
+        char overrideBuf[64] = {0};
+        vr::VRSettings()->GetString("TrackingOverrides", "/devices/BSB-SLAM/SLAM_TRACKER_001", overrideBuf, sizeof(overrideBuf), &err);
+        const bool headOverride = (err == vr::VRSettingsError_None && std::string(overrideBuf) == "/user/head");
+        m_headOverrideEnabled.store(headOverride, std::memory_order_relaxed);
+    }
+    if (cfg.universe_id != 0) {
+        std::lock_guard<std::mutex> lock(m_universeMutex);
+        m_universeKeeper.SetConfigured(cfg.universe_id);
+    }
+
     if (cfg.calibration_version != kCalibrationVersion)
     {
         // A calibration absorbs the raw coordinate basis. Applying values solved
@@ -1182,9 +1522,13 @@ void CGenericTracker::UdpThreadFunction()
     };
 
     while (!m_bStopUdpThread) {
-        if (m_cameraCallbackId >= 0 && !m_cameraStream.running()) {
-            try { m_pDevice->fisheyeCameras()->unregisterCallback(m_cameraCallbackId); } catch (...) {}
-            m_cameraCallbackId = -1;
+        {
+            bool needStop = false;
+            {
+                std::lock_guard<std::mutex> lock(m_cameraMutex);
+                needStop = (m_cameraCallbackId >= 0 && !m_cameraStream.running());
+            }
+            if (needStop) StopCameraStream();
         }
         if (m_floorScanStatus.load() == 1 && SteadyNowSeconds() - m_floorScanStarted.load() > 4.0) {
             m_floorScanStatus.store(3);
@@ -1355,7 +1699,8 @@ void CGenericTracker::UdpThreadFunction()
                 SaveCslamMap();
             }
             else if (isCmd(cmd, "RESET_SLAM")) {
-                if (m_bSlamReady.load(std::memory_order_acquire)) {
+                auto slam = GetSlam();
+                if (m_bSlamReady.load(std::memory_order_acquire) && slam) {
                     Log("RESET_SLAM: resetting SLAM map and re-settling...");
                     m_bWorldTransformActive.store(false);
                     m_bSettled.store(false);
@@ -1369,18 +1714,27 @@ void CGenericTracker::UdpThreadFunction()
                     m_levelReady.store(false); // the new map has its own vertical
                     m_levelDegrees.store(0.0);
                     m_floorScanStatus.store(0);
-                    try { m_pSlam->reset(); } catch (...) { Log("RESET_SLAM: reset threw."); }
+                    try { slam->reset(); } catch (...) { Log("RESET_SLAM: reset threw."); }
                 }
+            }
+            else if (cmd == "RECONNECT") {
+                m_bReconnectRequested.store(true, std::memory_order_release);
+                const char* reply = "OK Reconnect scheduled";
+                sendto((SOCKET)m_udpSocket, reply, (int)strlen(reply), 0, (sockaddr*)&clientAddr, clientAddrLen);
             }
             else if (cmd == "START_CAMERA_STREAM") {
                 const char* reply = "ERROR Camera unavailable";
-                if (m_bSlamReady.load(std::memory_order_acquire) && m_pDevice && m_pDevice->fisheyeCameras()) {
+                auto dev = GetDevice();
+                if (m_bSlamReady.load(std::memory_order_acquire) && dev && dev->fisheyeCameras()) {
+                    std::lock_guard<std::mutex> lock(m_cameraMutex);
                     if (m_cameraCallbackId >= 0) {
                         reply = "OK Camera stream already running";
                     } else if (m_cameraStream.start()) {
                         try {
-                            m_cameraCallbackId = m_pDevice->fisheyeCameras()->registerCallback(
-                                [this](const xv::FisheyeImages& pair) {
+                            const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
+                            m_cameraCallbackId = dev->fisheyeCameras()->registerCallback(
+                                [this, epoch](const xv::FisheyeImages& pair) {
+                                    if (m_connectionEpoch.load(std::memory_order_acquire) != epoch) return;
                                     if (pair.images.size() < 2) return;
                                     const auto& left = pair.images[0];
                                     const auto& right = pair.images[1];
@@ -1395,19 +1749,16 @@ void CGenericTracker::UdpThreadFunction()
                 sendto((SOCKET)m_udpSocket, reply, (int)strlen(reply), 0, (sockaddr*)&clientAddr, clientAddrLen);
             }
             else if (cmd == "STOP_CAMERA_STREAM") {
-                if (m_cameraCallbackId >= 0) {
-                    try { m_pDevice->fisheyeCameras()->unregisterCallback(m_cameraCallbackId); } catch (...) {}
-                    m_cameraCallbackId = -1;
-                }
-                m_cameraStream.stop();
+                StopCameraStream();
                 const char* reply = "OK Camera stream stopped";
                 sendto((SOCKET)m_udpSocket, reply, (int)strlen(reply), 0, (sockaddr*)&clientAddr, clientAddrLen);
             }
             else if (cmd == "GET_CAMERA_CALIB") {
                 std::string reply = "ERROR Camera calibration unavailable";
-                if (m_bSlamReady.load(std::memory_order_acquire) && m_pDevice && m_pDevice->fisheyeCameras()) {
+                auto dev = GetDevice();
+                if (m_bSlamReady.load(std::memory_order_acquire) && dev && dev->fisheyeCameras()) {
                     try {
-                        const auto& cameras = m_pDevice->fisheyeCameras()->calibration();
+                        const auto& cameras = dev->fisheyeCameras()->calibration();
                         if (!cameras.empty()) reply = CameraCalibrationJson(cameras);
                     } catch (...) {}
                 }
@@ -1420,7 +1771,7 @@ void CGenericTracker::UdpThreadFunction()
                 const double callbackAgeMs = callbackTime > 0.0 ? (SteadyNowSeconds() - callbackTime) * 1000.0 : -1.0;
                 snprintf(reply, sizeof(reply),
                     "STATUS slam_ready=%d settled=%d confidence=%.2f world_active=%d "
-                    "cslam_load_attempted=%d streaming=%d camera_stream=%d sample_age_ms=%.2f pose_offset_ms=%.2f floor_scan=%d floor_height=%.3f get_pose_ms=%.2f pose_tick_ms=%.2f callback_age_ms=%.2f callback_submit_ms=%.2f sdk_prediction_ms=%.2f angular_frame=%d linear_frame=%d level_ready=%d level_deg=%.2f accel_norm=%.3f raw_pose_age_ms=%.2f",
+                    "cslam_load_attempted=%d streaming=%d camera_stream=%d sample_age_ms=%.2f pose_offset_ms=%.2f floor_scan=%d floor_height=%.3f get_pose_ms=%.2f pose_tick_ms=%.2f callback_age_ms=%.2f callback_submit_ms=%.2f sdk_prediction_ms=%.2f angular_frame=%d linear_frame=%d level_ready=%d level_deg=%.2f accel_norm=%.3f raw_pose_age_ms=%.2f reconnects=%d",
                     (int)m_bSlamReady.load(), (int)m_bSettled.load(), m_lastConfidence.load(),
                     (int)m_bWorldTransformActive.load(), (int)m_bCslamLoadAttempted.load(),
                     (int)m_bStreamCalibrationData.load(), (int)m_cameraStream.running(), m_lastSampleAgeMs.load(),
@@ -1428,7 +1779,7 @@ void CGenericTracker::UdpThreadFunction()
                     m_lastGetPoseMs.load(), m_lastPoseTickMs.load(), callbackAgeMs, m_lastCallbackToSubmitMs.load(),
                     m_lastAppliedPredictionMs.load(), m_angularFrame.load(), m_linearFrame.load(),
                     (int)m_levelReady.load(), m_levelDegrees.load(),
-                    m_accelNormReport.load(), m_lastRawPoseAgeMs.load());
+                    m_accelNormReport.load(), m_lastRawPoseAgeMs.load(), m_reconnectCount.load());
                 sendto((SOCKET)m_udpSocket, reply, (int)strlen(reply), 0, (sockaddr*)&clientAddr, clientAddrLen);
             }
             else if (isCmd(cmd, "GET_CONFIG")) {
@@ -1458,10 +1809,6 @@ void CGenericTracker::UdpThreadFunction()
         }
     }
 
-    if (m_cameraCallbackId >= 0) {
-        try { m_pDevice->fisheyeCameras()->unregisterCallback(m_cameraCallbackId); } catch (...) {}
-        m_cameraCallbackId = -1;
-    }
-    m_cameraStream.stop();
+    StopCameraStream();
     Log("UDP IPC Thread stopped");
 }
