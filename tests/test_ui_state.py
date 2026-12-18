@@ -2,8 +2,12 @@ import math
 import unittest
 
 import ui_state
-from ui_state import (action_outcome, checklist, mount_matches, mount_trim, nudge_mount, number, parse_mount,
-                      progress_text, recovery_hint, setting_value, setup_step, tools_hint)
+import json
+from pathlib import Path
+
+from ui_state import (action_outcome, calibration_document, checklist, mount_matches, mount_trim, nudge_mount, number,
+                      parse_calibration, parse_mount, progress_text, recovery_hint, setting_value, setup_step,
+                      tools_hint)
 
 PROFILE_ROTATION = [0.0, 0.0, 0.0871557427, 0.9961946981]  # upside down, pitched 10 degrees
 
@@ -72,6 +76,32 @@ class UIStateTests(unittest.TestCase):
             parse_mount(["0"] * 7)
         with self.assertRaisesRegex(ValueError, "X:"):
             parse_mount(["bad", "0", "0", "1", "0", "0", "0"])
+
+    def test_calibration_files_round_trip_and_accept_the_bundled_profile(self):
+        position, rotation = [.01, -.02, .05], [0.0, 0.0, 0.0871557427, 0.9961946981]
+        text = json.dumps(calibration_document("My mount", position, rotation))
+        self.assertEqual(parse_calibration(text), ("My mount", {"position": position, "rotation": rotation}))
+        profile = Path(__file__).resolve().parents[1] / "profiles/beyond-cover-xr50.json"
+        name, payload = parse_calibration(profile.read_text(encoding="utf-8"))
+        self.assertIn("Beyond Cover", name)
+        self.assertEqual(payload["rotation"], rotation)
+
+    def test_calibration_files_that_cannot_be_applied_safely_are_rejected(self):
+        good = calibration_document("Mount", [0, 0, 0], [1, 0, 0, 0])
+        for text in ("", "not json", "[]", json.dumps({"schema": "beyond-slam/xvisio-fisheye-calibration/v1", "cameras": []}),
+                     json.dumps({key: value for key, value in good.items() if key != "rotation"})):
+            with self.assertRaisesRegex(ValueError, "isn't a Beyond-SLAM mount calibration"):
+                parse_calibration(text)
+        for version in (1, 3, None, True, "2"):
+            with self.assertRaisesRegex(ValueError, "different version"):
+                parse_calibration(json.dumps(dict(good, calibration_version=version)))
+        for position in ([0, 0], [0, 0, 2.5], [0, 0, "1"], [0, 0, True], [0, 0, float("nan")], [0, 0, 10 ** 400], "000"):
+            with self.assertRaisesRegex(ValueError, "position"):
+                parse_calibration(json.dumps(dict(good, position=position)))
+        for rotation in ([1, 0, 0], [0, 0, 0, 0], [1, 1, 0, 0], [2, 0, 0, 0], [float("inf"), 0, 0, 0]):
+            with self.assertRaisesRegex(ValueError, "unit quaternion"):
+                parse_calibration(json.dumps(dict(good, rotation=rotation)))
+        self.assertEqual(parse_calibration(json.dumps(dict(good, name=7)))[0], "")
 
     def test_setting_success_waits_for_driver_readback(self):
         state = {"driver_online": True, "config_available": True, "settings": {"prediction_s": ".010"}}

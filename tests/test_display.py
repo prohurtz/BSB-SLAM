@@ -115,6 +115,68 @@ class DisplayLayoutTests(unittest.TestCase):
             self.assertEqual(picker.call_args.kwargs["initialdir"], "C:/Program Files/xvsdk")
             self.assertTrue(picker.call_args.kwargs["mustexist"])
 
+    def test_calibration_exports_to_a_file_and_imports_it_back(self):
+        import json
+        import tempfile
+        app, ui = self.app, self.ui
+        self.state["settings"]["offset_x"] = .2
+        ui.update_views()
+        with tempfile.TemporaryDirectory() as folder:
+            saved = Path(folder) / "my-mount.json"
+            with mock.patch.object(app.filedialog, "asksaveasfilename", return_value=str(saved)) as picker:
+                ui.calibration_export.invoke()
+            self.assertEqual(picker.call_args.kwargs["defaultextension"], ".json")
+            self.assertIn("exported", ui.notice.get())
+            document = json.loads(saved.read_text(encoding="utf-8"))
+            self.assertEqual(document["name"], "my-mount")
+            self.assertEqual(document["calibration_version"], app.backend.CALIBRATION_VERSION)
+            self.assertAlmostEqual(document["position"][0], .2)
+            self.assertEqual(document["rotation"], app.backend.MOUNT_PROFILE["rotation"])
+            # The file that was just saved matches what is applied, so nothing is sent.
+            with mock.patch.object(app.filedialog, "askopenfilename", return_value=str(saved)) as picker, \
+                 mock.patch.object(ui, "run_action") as submit:
+                ui.calibration_import.invoke()
+                self.assertEqual(picker.call_args.kwargs["initialdir"], folder)
+                submit.assert_not_called()
+            self.assertIn("already in use", ui.notice.get())
+            # After the mount changes, importing the file applies its offsets and confirms by name.
+            self.state["settings"]["offset_x"] = 0.0
+            ui.update_views()
+            with mock.patch.object(app.filedialog, "askopenfilename", return_value=str(saved)), \
+                 mock.patch.object(ui, "start_worker") as worker:
+                ui.calibration_import.invoke()
+            payload = worker.call_args.args[1]
+            self.assertAlmostEqual(payload["position"][0], .2)
+            self.assertTrue(ui.action_busy)
+            self.state["settings"]["offset_x"] = .2
+            ui.events.put((self.state, "apply_mount_offsets", None, None))
+            ui.drain()
+            self.assertFalse(ui.action_busy)
+            self.assertIn("my-mount", ui.notice.get())
+            self.assertIn("imported", ui.notice.get())
+            self.assertEqual(ui.notice_label.cget("style"), "Success.TLabel")
+            # Files that are not mount calibrations are refused with an explanation.
+            wrong = Path(folder) / "camera-calibration.json"
+            wrong.write_text(json.dumps({"schema": "beyond-slam/xvisio-fisheye-calibration/v1", "cameras": []}))
+            with mock.patch.object(app.filedialog, "askopenfilename", return_value=str(wrong)), \
+                 mock.patch.object(ui, "run_action") as submit:
+                ui.calibration_import.invoke()
+                submit.assert_not_called()
+            self.assertIn("camera-calibration.json was not imported", ui.notice.get())
+            self.assertEqual(ui.notice_label.cget("style"), "Error.TLabel")
+            # Cancelling either dialog changes nothing.
+            ui.show_feedback()
+            with mock.patch.object(app.filedialog, "askopenfilename", return_value=""), \
+                 mock.patch.object(app.filedialog, "asksaveasfilename", return_value=""):
+                ui.calibration_import.invoke()
+                ui.calibration_export.invoke()
+            self.assertEqual(ui.notice.get(), "")
+        # Importing needs somewhere to save the offsets: a running driver, or SteamVR closed.
+        self.state.update(driver_online=False, can_save_mount_offline=False)
+        ui.update_views()
+        self.assertTrue(ui.calibration_import.instate(["disabled"]))
+        self.assertFalse(ui.calibration_export.instate(["disabled"]))
+
     def wait_for(self, condition, timeout=5):
         deadline = time.monotonic() + timeout
         while not condition():

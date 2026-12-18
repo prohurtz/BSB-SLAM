@@ -2,7 +2,6 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -40,10 +39,12 @@ class InstallationTests(unittest.TestCase):
             driver_path=mock.Mock(return_value=self.target), openvr_registry=mock.Mock(return_value=self.registry),
             steamvr_running=mock.Mock(return_value=False)))
         self.stack.enter_context(mock.patch.object(backend.sdk_setup, "sdk_bin", return_value=self.bundle / "bin/win64"))
-        self.run = self.stack.enter_context(mock.patch.object(backend.subprocess, "run", side_effect=self.register))
+        # Setup must never start a SteamVR tool: vrpathreg adddriver launches SteamVR itself.
+        self.run = self.stack.enter_context(mock.patch.object(backend.subprocess, "run"))
+        self.addCleanup(self.run.assert_not_called)
 
-    def register(self, *args, **kwargs):
-        self.registry.write_text(json.dumps({"external_drivers": ["other-driver", str(self.target)]}))
+    def drivers(self):
+        return json.loads(self.registry.read_text())["external_drivers"]
 
     def assert_previous_intact(self):
         self.assertEqual((self.target / "bin/win64/driver_BSB-SLAM.dll").read_bytes(), b"previous")
@@ -57,29 +58,60 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(settings["steamvr"], {"ipd": .064})
         self.assertEqual(settings["BSB-SLAM"], {"offset_x": .2})
         self.assertEqual((self.target / "bin/win64/driver_BSB-SLAM.dll").read_bytes(), b"new")
+        self.assertEqual(self.drivers(), ["other-driver", str(self.target)])
         backup = Path(str(self.settings) + ".before-beyond-slam.bak")
         self.assertEqual(backup.read_bytes(), self.settings_before)
         backend.install_driver(enable_tracking=True)
         self.assertEqual(backup.read_bytes(), self.settings_before)
+        self.assertEqual(self.drivers(), ["other-driver", str(self.target)])
         self.assertEqual(list(self.target.parent.glob("driver-setup-*")), [])
+
+    def test_registration_keeps_the_rest_of_a_fresh_steamvr_registry(self):
+        # SteamVR writes null for external_drivers until a driver is added.
+        self.registry.write_text(json.dumps({"external_drivers": None, "runtime": ["C:/SteamVR"], "version": 1}))
+        backend.install_driver(enable_tracking=True)
+        document = json.loads(self.registry.read_text())
+        self.assertEqual(document, {"external_drivers": [str(self.target)], "runtime": ["C:/SteamVR"], "version": 1})
+
+    def test_missing_registry_asks_for_a_steamvr_start_without_changes(self):
+        self.registry.unlink()
+        with self.assertRaisesRegex(RuntimeError, "registry is missing"):
+            backend.install_driver(enable_tracking=True)
+        self.assertFalse(self.registry.exists())
+        self.assertEqual((self.target / "bin/win64/driver_BSB-SLAM.dll").read_bytes(), b"previous")
+        self.assertEqual(self.settings.read_bytes(), self.settings_before)
+
+    def test_uninstall_unlists_only_this_driver(self):
+        backend.install_driver(enable_tracking=True)
+        backend.unregister_driver()
+        self.assertEqual(self.drivers(), ["other-driver"])
+        self.assertEqual(json.loads(self.settings.read_text())["TrackingOverrides"], {"other": "keep"})
 
     def test_failed_registration_restores_files_registry_settings_and_legacy_driver(self):
         legacy = self.steam / "drivers/BSB-SLAM"
         legacy.mkdir(parents=True)
         (legacy / "marker").write_text("legacy")
-        def fail(*args, **kwargs):
-            self.register()
-            raise subprocess.CalledProcessError(1, "vrpathreg")
-        self.run.side_effect = fail
-        with self.assertRaisesRegex(RuntimeError, "previous configuration restored"):
-            backend.install_driver(enable_tracking=True)
+        original, failed = backend.atomic_write, []
+        def fail_once(path, data):
+            original(path, data)
+            if path == self.registry and not failed:
+                failed.append(path)
+                raise PermissionError("registry is locked")
+        with mock.patch.object(backend, "atomic_write", side_effect=fail_once):
+            with self.assertRaisesRegex(RuntimeError, "previous configuration restored"):
+                backend.install_driver(enable_tracking=True)
+        self.assertEqual(failed, [self.registry])
         self.assert_previous_intact()
         self.assertEqual((legacy / "marker").read_text(), "legacy")
 
-    def test_registration_success_code_without_registry_entry_is_rejected(self):
-        self.run.side_effect = None
-        with self.assertRaisesRegex(RuntimeError, "did not register"):
-            backend.install_driver(enable_tracking=True)
+    def test_registration_that_does_not_reach_the_registry_is_rejected(self):
+        original = backend.atomic_write
+        def skip_registry(path, data):
+            if path != self.registry:
+                original(path, data)
+        with mock.patch.object(backend, "atomic_write", side_effect=skip_registry):
+            with self.assertRaisesRegex(RuntimeError, "registration was not saved"):
+                backend.install_driver(enable_tracking=True)
         self.assert_previous_intact()
 
     def test_settings_write_failure_restores_the_driver_and_registration(self):
@@ -98,14 +130,12 @@ class InstallationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing"):
             backend.install_driver(enable_tracking=True)
         self.assert_previous_intact()
-        self.run.assert_not_called()
 
     def test_copy_failure_does_not_modify_live_driver(self):
         with mock.patch.object(backend.shutil, "copy2", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(RuntimeError, "previous configuration restored"):
                 backend.install_driver(enable_tracking=True)
         self.assert_previous_intact()
-        self.run.assert_not_called()
 
     def test_failed_directory_swap_retains_recovery_when_restore_is_locked(self):
         rename = Path.rename
@@ -119,14 +149,13 @@ class InstallationTests(unittest.TestCase):
         recovery = list(self.target.parent.glob("driver-setup-*/previous"))
         self.assertEqual(len(recovery), 1)
         self.assertEqual((recovery[0] / "bin/win64/driver_BSB-SLAM.dll").read_bytes(), b"previous")
-        self.run.assert_not_called()
+        self.assertEqual(self.registry.read_bytes(), self.registry_before)
 
     def test_steamvr_starting_during_staging_aborts_without_changes(self):
         backend.steamvr_running.side_effect = [False, True]
         with self.assertRaisesRegex(RuntimeError, "SteamVR started"):
             backend.install_driver(enable_tracking=True)
         self.assert_previous_intact()
-        self.run.assert_not_called()
 
     def test_invalid_settings_are_not_replaced(self):
         self.settings.write_text('{"TrackingOverrides": []}')
@@ -134,4 +163,3 @@ class InstallationTests(unittest.TestCase):
             backend.install_driver(enable_tracking=True)
         self.assertEqual(self.settings.read_text(), '{"TrackingOverrides": []}')
         self.assertEqual(self.registry.read_bytes(), self.registry_before)
-        self.run.assert_not_called()

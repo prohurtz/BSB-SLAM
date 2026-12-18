@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="assets/beyond-slam-icon.png" alt="Beyond-SLAM icon" width="112">
+  <img src="docs/headset-front.jpg" alt="Bigscreen Beyond with the Xvisio XR50 mounted on the front" width="49%">
+  <img src="docs/headset-side.jpg" alt="Side view of the Beyond in the Beyond-SLAM mount" width="49%">
 </p>
 
 <h1 align="center">Beyond-SLAM</h1>
@@ -18,7 +19,7 @@
 
 Beyond-SLAM lets a **Bigscreen Beyond** track itself with an **Xvisio XR50** SLAM camera, so the Lighthouse base stations can stay in their box.
 
-It comes with a SteamVR driver and a desktop app that sets everything up for you.
+It comes with a SteamVR driver and a desktop app that guides you through setup.
 
 <p align="center">
   <img src="docs/home-setup.png" alt="Beyond-SLAM Control guiding setup" width="49%">
@@ -30,8 +31,10 @@ It comes with a SteamVR driver and a desktop app that sets everything up for you
 - A Bigscreen Beyond
 - An Xvisio XR50 ([buy one at Mouser](https://www.mouser.com/en/ProductDetail/Xvisio/XR50?qs=T%252BzbugeAwjjZam0seb3s1Q%3D%3D) [Or Electromaker (better for international)](https://www.electromaker.io/shop/product/small-form-factor-6dof-sensor)) 
 - A USB-C to Micro-USB cable ([recommended](https://link.amazon/B0aq5lDhA), [alternative](https://link.amazon/B0aeJE4tO)). 0.65 ft is the shortest that works; 0.6 ft is too short.
-- A Windows 10/11 64-bit PC with SteamVR
+- A Windows PC with SteamVR
 - The mount below (or your own)
+- 4x M2 screws @ 6mm length
+- 4x M2 nuts (square might work best but I used hex)
 
 ## The mount
 
@@ -39,14 +42,15 @@ The mount is a shell that holds the XR50 on the Beyond. Download [`mount/bsb-sla
 
 No printer? Upload the STEP file to [JLCPCB 3D printing](https://jlcpcb.com/3d-printing) and order it in MJF (Multi Jet Fusion) nylon.
 
-The app includes a matching mount profile, so you can apply the offsets with one click. If you design your own mount, you can enter its offsets by hand on the **Mount** page.
+The app includes a matching mount profile, so you can apply the offsets with one click. If you design your own mount, you can enter its offsets by hand on the **Mount** page. The same page can export your calibration to a file and import one that someone shared with you.
+
+I reccomend printing in PETG or better material for higher temp resistance.
 
 ## Get started
 
-1. Install SteamVR and open it once, then close it.
-2. Download `Beyond-SLAM-Setup.exe` from [Releases](https://github.com/prohurtz/BSB-SLAM/releases) and run it.
-3. Plug in the Beyond and the XR50, then open **Beyond-SLAM Control**.
-4. Follow the steps on **Home**.
+1. Download `Beyond-SLAM-Setup.exe` from [Releases](https://github.com/prohurtz/BSB-SLAM/releases) and run it.
+2. Plug in the Beyond and the XR50, then open **Beyond-SLAM Control**.
+3. Follow the steps on **Home**.
 
 The app also checks GitHub for updates and installs them for you.
 
@@ -122,6 +126,6 @@ Beyond-SLAM is released under the [MIT License](LICENSE).
 
 Thanks to [OpenVR](https://github.com/ValveSoftware/openvr) (BSD 3-Clause, headers vendored in `Driver/openvr-master`) and the [Sun Valley ttk theme](https://github.com/rdbende/Sun-Valley-ttk-theme).
 
-We don't redistribute the Xvisio SDK. You install it yourself, under Xvisio's terms. The app will help you get it.
+We don't redistribute the Xvisio SDK. You need install it yourself, under Xvisio's terms. The app will link you to it to download and install.
 
 This project is not affiliated with Bigscreen, Xvisio, or Valve.

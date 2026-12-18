@@ -51,8 +51,7 @@ class DesktopTests(unittest.TestCase):
             tool.parent.mkdir(parents=True)
             tool.write_bytes(b"test")
             registry = root / "openvrpaths.vrpath"
-            def register(*args, **kwargs):
-                registry.write_text(json.dumps({"external_drivers": [str(driver)]}))
+            registry.write_text(json.dumps({"external_drivers": []}))
             with mock.patch.object(backend.sdk_setup, "sdk_bin", return_value=binary), \
                  mock.patch.object(backend, "openvr_registry", return_value=registry), \
                  mock.patch.object(backend, "ROOT", root), \
@@ -60,9 +59,11 @@ class DesktopTests(unittest.TestCase):
                  mock.patch.object(backend, "steam_root", return_value=root), \
                  mock.patch.object(backend, "steamvr_root", return_value=root), \
                  mock.patch.object(backend, "driver_path", return_value=driver), \
-                 mock.patch.object(backend.subprocess, "run", side_effect=register) as run:
+                 mock.patch.object(backend.subprocess, "run") as run:
                 backend.install_driver()
-            self.assertEqual(run.call_args.args[0], [str(tool), "adddriver", str(driver)])
+            # vrpathreg adddriver would start SteamVR, so the registry is edited directly.
+            run.assert_not_called()
+            self.assertEqual(json.loads(registry.read_text())["external_drivers"], [str(driver)])
             self.assertEqual((binary / "xvsdk.dll").read_bytes(), b"test")
 
     def test_uninstall_removes_only_this_tracking_override(self):
@@ -71,11 +72,15 @@ class DesktopTests(unittest.TestCase):
             (root / "config").mkdir()
             settings = root / "config/steamvr.vrsettings"
             settings.write_text(json.dumps({"TrackingOverrides": {backend.OVERRIDE_KEY: "/user/head", "other": "keep"}}))
+            registry = root / "openvrpaths.vrpath"
+            registry.write_text(json.dumps({"external_drivers": ["other-driver", str(root / "driver")]}))
             with mock.patch.object(backend, "steamvr_running", return_value=False), \
                  mock.patch.object(backend, "steam_root", return_value=root), \
-                 mock.patch.object(backend, "steamvr_root", return_value=None):
+                 mock.patch.object(backend, "openvr_registry", return_value=registry), \
+                 mock.patch.object(backend, "driver_path", return_value=root / "driver"):
                 backend.unregister_driver()
             self.assertEqual(json.loads(settings.read_text())["TrackingOverrides"], {"other": "keep"})
+            self.assertEqual(json.loads(registry.read_text())["external_drivers"], ["other-driver"])
 
     def test_uninstall_refuses_changes_while_steamvr_runs(self):
         with mock.patch.object(backend, "steamvr_running", return_value=True), \

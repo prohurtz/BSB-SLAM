@@ -21,8 +21,9 @@ import updater
 from display import (AdaptiveButton, CenteredColumn, Disclosure, DisplayManager, FlowRow, ScrollPage,
                      dark_title_bar, enable_dpi_awareness, wrap_labels)
 from ui_controls import BooleanSetting, NumberSetting, enabled
-from ui_state import (action_outcome, checklist, floor_status_text, mount_matches, mount_trim, mount_values,
-                      nudge_mount, parse_mount, progress_text, recovery_hint, setup_step, tools_hint)
+from ui_state import (action_outcome, calibration_document, checklist, floor_status_text, mount_matches, mount_trim,
+                      mount_values, nudge_mount, parse_calibration, parse_mount, progress_text, recovery_hint,
+                      setup_step, tools_hint)
 from update_dialog import UpdateDialog
 from window_activation import restore_existing_instance
 
@@ -33,6 +34,7 @@ FIRST_UPDATE_CHECK_MS = 3000
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 # Closing during these could leave SteamVR settings half-written.
 UNINTERRUPTIBLE = ("setup_tracking", "apply_mount_offsets", "use_base_stations", "use_sdk_folder")
+CALIBRATION_FILES = (("Mount calibration", "*.json"), ("All files", "*.*"))
 
 
 class ControlApp:
@@ -66,6 +68,7 @@ class ControlApp:
         self.progress_running = False
         self.mount_syncing = self.mount_dirty = False
         self.mount_entries = []
+        self.calibration_folder = None
         self.dynamic = {}
         self.prefs = preferences.load()
         self.update_events = queue.Queue()
@@ -302,8 +305,12 @@ class ControlApp:
                   "It is a CAD estimate; use it only with this exact mount.")
         self.mount_status = tk.StringVar()
         ttk.Label(self.mount, textvariable=self.mount_status, style="Secondary.TLabel").pack(fill="x", pady=(0, 16))
-        self.profile_button = AdaptiveButton(self.mount, text="Apply mount profile", style="Accent.TButton", command=self.apply_profile)
-        self.profile_button.pack(anchor="w", pady=(0, 24))
+        row = self.row(self.mount)
+        self.profile_button = row.add(AdaptiveButton(row, text="Apply mount profile", style="Accent.TButton", command=self.apply_profile))
+        self.calibration_import = row.add(AdaptiveButton(row, text="Import calibration…", command=self.import_calibration))
+        self.calibration_export = row.add(AdaptiveButton(row, text="Export calibration…", command=self.export_calibration))
+        self.text(self.mount, "Export saves your mount calibration to a file you can keep or share. "
+                  "Importing a file replaces the offsets in use now.", "Secondary.TLabel", (0, 24))
         self.custom_mount = self.disclosure(self.mount, "Custom offsets")
         self.text(self.custom_mount.content, "For a different mount, enter offsets you measured. "
                   "Position is in meters; rotation is a unit quaternion.", "Secondary.TLabel")
@@ -435,6 +442,63 @@ class ControlApp:
         if not self.mount_save.instate(["disabled"]):
             self.run_action("apply_mount_offsets", self.mount_payload())
 
+    def calibration_dialog(self, dialog, **options):
+        """Ask for a calibration file, starting in the last folder used or in Documents."""
+        documents = Path.home() / "Documents"
+        folder = self.calibration_folder or (documents if documents.is_dir() else Path.home())
+        chosen = dialog(parent=self.root, initialdir=str(folder), filetypes=CALIBRATION_FILES, **options)
+        if not chosen:
+            return None
+        self.calibration_folder = Path(chosen).parent
+        return Path(chosen)
+
+    def export_calibration(self):
+        if self.calibration_export.instate(["disabled"]):
+            return
+        path = self.calibration_dialog(filedialog.asksaveasfilename, title="Export mount calibration",
+                                       initialfile="beyond-slam-mount.json", defaultextension=".json")
+        actual = mount_values(self.state)
+        if path is None or actual is None:
+            return
+        name = backend.MOUNT_PROFILE["name"] if mount_matches(self.profile_payload(), self.state) else path.stem
+        document = calibration_document(name, actual[:3], actual[3:])
+        try:
+            backend.atomic_write(path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
+        except OSError:
+            logging.warning("Could not export the mount calibration", exc_info=True)
+            self.show_feedback(f"Couldn't save the calibration to {path}. Choose another folder and try again.", error=True)
+            return
+        self.show_feedback(f"Mount calibration exported to {path}." +
+                           (" Your unsaved custom offsets were not included." if self.mount_dirty else ""))
+
+    def import_calibration(self):
+        if self.calibration_import.instate(["disabled"]):
+            return
+        path = self.calibration_dialog(filedialog.askopenfilename, title="Import mount calibration")
+        if path is None:
+            return
+        try:
+            if path.stat().st_size > 1048576:
+                raise ValueError("This file isn't a Beyond-SLAM mount calibration.")
+            name, payload = parse_calibration(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError):
+            self.show_feedback(f"Couldn't read {path.name}. Check the file and try again.", error=True)
+            return
+        except ValueError as exc:
+            self.show_feedback(f"{path.name} was not imported. {exc}", error=True)
+            return
+        # The state can change while the file dialog is open.
+        self.update_mount()
+        if self.calibration_import.instate(["disabled"]):
+            self.show_feedback(f"{path.name} was not imported. Mount offsets can't be saved right now.", error=True)
+        elif mount_matches(payload, self.state):
+            self.update_mount(reset=True)
+            self.show_feedback(f"The calibration in {path.name} is already in use.")
+        else:
+            label = f"“{name}” imported from {path.name}." if name else f"Mount calibration imported from {path.name}."
+            self.run_action("apply_mount_offsets", payload, source="import",
+                            success=label + " Verify alignment with gentle movement.")
+
     def update_mount(self, reset=False):
         actual = mount_values(self.state)
         if reset:
@@ -471,6 +535,8 @@ class ControlApp:
         enabled(self.mount_revert, self.mount_dirty and not busy)
         for entry in self.mount_entries:
             enabled(entry, can_save and not busy)
+        enabled(self.calibration_import, can_save and not busy)
+        enabled(self.calibration_export, actual is not None and not busy)
         # Nudging only makes sense while you can see the result in the headset.
         live = bool(self.state.get("driver_online") and self.state.get("config_available") and actual is not None)
         for button in self.level_buttons:
@@ -537,7 +603,7 @@ class ControlApp:
         except (OSError, AttributeError):
             self.show_feedback(f"Couldn't open the log folder. It is at {folder}", error=True)
 
-    def run_action(self, action, payload=None, source=None):
+    def run_action(self, action, payload=None, source=None, success=None):
         if self.action_busy or self.update_stage or self.closed:
             return
         prompts = {"reset_slam": ("Restart tracking?", "Tracking will restart and floor height will need to be set again."),
@@ -548,7 +614,7 @@ class ControlApp:
             return
         self.show_feedback()
         self.operation = {"action": action, "payload": payload or {}, "sent": False, "source": source,
-                          "floor_started": self.state.get("floor_scan") != 2}
+                          "success": success, "floor_started": self.state.get("floor_scan") != 2}
         self.action_busy = True
         if self.busy:
             self.pending_action = (action, payload or {})
@@ -579,7 +645,10 @@ class ControlApp:
             self.start_worker()
 
     def finish_operation(self, message, error=False):
-        reset_mount = not error and self.operation and self.operation.get("source") == "profile"
+        operation = self.operation or {}
+        reset_mount = not error and operation.get("source") in ("profile", "import")
+        if not error and operation.get("success"):
+            message = operation["success"]
         self.operation, self.action_busy = None, False
         if reset_mount:
             self.update_mount(reset=True)
